@@ -141,7 +141,7 @@ def resolve_upstream_ips(force: bool = False) -> tuple[str, ...]:
                 doh_url,
                 params={'name': PETKIT_HOST, 'type': 'A'},
                 headers={'Accept': 'application/dns-json'},
-                timeout=(3, 5),
+                timeout=(5, 8),
             )
             response.raise_for_status()
             payload = response.json()
@@ -183,7 +183,7 @@ def request_upstream(method: str, fullpath: str, query_string: bytes, headers: d
             cookies=cookies,
             allow_redirects=False,
             verify=False,
-            timeout=(3, 10),
+            timeout=(6, 15),
         )
 
     last_error = None
@@ -200,7 +200,7 @@ def request_upstream(method: str, fullpath: str, query_string: bytes, headers: d
                     cookies=cookies,
                     allow_redirects=False,
                     verify=False,
-                    timeout=(3, 10),
+                    timeout=(6, 15),
                 )
             except requests.RequestException as error:
                 last_error = error
