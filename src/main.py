@@ -3,6 +3,9 @@ import json
 import logging
 import signal
 import sys
+import ipaddress
+import threading
+import time
 import requests
 import urllib.parse
 from flask import Flask, request, Response
@@ -14,6 +17,7 @@ from petkit_device import PetkitDeviceManager
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 PETKIT_HOST = os.getenv('PETKIT_HOST') or 'api.eu-pet.com'
+PETKIT_DOH_URL = os.getenv('PETKIT_DOH_URL') or None
 SERVER_IP = os.getenv('SERVER_IP') or '127.0.0.1'
 SERVER_PORT = env_port('SERVER_PORT', 80)
 TARGET_SN = os.getenv('TARGET_SN') or None
@@ -103,6 +107,108 @@ def _build_upstream_url(fullpath: str, query_string: bytes) -> str:
     if query_string:
         url = f"{url}?{query_string.decode('latin-1')}"
     return url
+
+
+_resolver_lock = threading.Lock()
+_resolver_ips: tuple[str, ...] = ()
+_resolver_expires_at = 0.0
+_resolver_session = requests.Session()
+_resolver_session.trust_env = False
+
+
+def _usable_public_ipv4(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return ip.version == 4 and ip.is_global and address != SERVER_IP
+
+
+def resolve_upstream_ips(force: bool = False) -> tuple[str, ...]:
+    global _resolver_ips, _resolver_expires_at
+
+    doh_url = PETKIT_DOH_URL
+    if not doh_url:
+        raise RuntimeError("PETKIT_DOH_URL is not configured")
+
+    now = time.monotonic()
+    with _resolver_lock:
+        if not force and _resolver_ips and now < _resolver_expires_at:
+            return _resolver_ips
+
+        try:
+            response = _resolver_session.get(
+                doh_url,
+                params={'name': PETKIT_HOST, 'type': 'A'},
+                headers={'Accept': 'application/dns-json'},
+                timeout=(3, 5),
+            )
+            response.raise_for_status()
+            payload = response.json()
+            if payload.get('Status') != 0:
+                raise RuntimeError(f"DoH lookup for {PETKIT_HOST} failed with status {payload.get('Status')}")
+
+            ips = []
+            ttls = []
+            for answer in payload.get('Answer', []):
+                address = answer.get('data', '')
+                if answer.get('type') == 1 and _usable_public_ipv4(address):
+                    if address not in ips:
+                        ips.append(address)
+                    ttls.append(int(answer.get('TTL', 300)))
+
+            if not ips:
+                raise RuntimeError(f"DoH lookup for {PETKIT_HOST} returned no usable public IPv4")
+
+            ttl = max(300, min(min(ttls or [300]), 3600))
+            _resolver_ips = tuple(ips)
+            _resolver_expires_at = time.monotonic() + ttl
+            logging.info("Resolved upstream %s via DoH to %s (TTL %ss)", PETKIT_HOST, ', '.join(_resolver_ips), ttl)
+            return _resolver_ips
+        except Exception as err:
+            if _resolver_ips:
+                logging.warning("DoH lookup failed (%s); reusing cached IPs %s", err, ', '.join(_resolver_ips))
+                _resolver_expires_at = time.monotonic() + 60
+                return _resolver_ips
+            raise
+
+
+def request_upstream(method: str, fullpath: str, query_string: bytes, headers: dict[str, str], data: bytes, cookies):
+    if not PETKIT_DOH_URL:
+        return requests.request(
+            method=method,
+            url=_build_upstream_url(fullpath, query_string),
+            headers=headers,
+            data=data,
+            cookies=cookies,
+            allow_redirects=False,
+            verify=False,
+            timeout=(3, 10),
+        )
+
+    last_error = None
+    suffix = f"{fullpath}?{query_string.decode('latin-1')}" if query_string else fullpath
+    for force_refresh in (False, True):
+        for address in resolve_upstream_ips(force=force_refresh):
+            url = f"http://{address}{suffix}"
+            try:
+                return requests.request(
+                    method=method,
+                    url=url,
+                    headers=headers,
+                    data=data,
+                    cookies=cookies,
+                    allow_redirects=False,
+                    verify=False,
+                    timeout=(3, 10),
+                )
+            except requests.RequestException as error:
+                last_error = error
+                logging.warning("Upstream %s (%s) failed: %s", PETKIT_HOST, address, error)
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError(f"No usable upstream address for {PETKIT_HOST}")
 
 
 def _safe_json_loads(raw: object):
@@ -233,7 +339,6 @@ def modify_serverinfo():
 @app.route('/<path:path>', methods=['GET', 'POST', 'PUT', 'DELETE', 'PATCH'])
 def proxy(path):
     fullpath = f"/{path}"
-    url = _build_upstream_url(fullpath, request.query_string)
     try:
         headers = _filter_request_headers(request.headers)
 
@@ -243,15 +348,13 @@ def proxy(path):
         except Exception as telemetry_err:
             logging.warning("Telemetry processing error on %s: %s", fullpath, telemetry_err)
 
-        response = requests.request(
+        response = request_upstream(
             method=request.method,
-            url=url,
+            fullpath=fullpath,
+            query_string=request.query_string,
             headers=headers,
             data=getattr(request, '_request_body', b''),
             cookies=request.cookies,
-            allow_redirects=False,
-            verify=False,
-            timeout=10
         )
 
         content_type = response.headers.get('Content-Type', '')
